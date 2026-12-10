@@ -1,4 +1,4 @@
-name: Visual Art lecture – December 4
+name: Visual Art lecture notes – recent classes
 
 on:
   workflow_dispatch:
@@ -180,65 +180,77 @@ jobs:
           import src.ai.summarizer as summary_module
 
           COURSE_ID = "40778"
-          LECTURE_DATE = "2026-12-04"
-          LECTURE_TITLE = "2026-12-04第8-9节"
+          CUTOFF_DATE = "2026-12-04"
+          LECTURE_COUNT = 3
 
           reporter = main.Reporter()
           reporter.run_header()
           client = main.ICourseClient(main.login_with_retry())
           course = client.get_course_detail(COURSE_ID)
-          matches = [
-              lecture for lecture in course["lectures"]
-              if lecture["date"] == LECTURE_DATE
-              and lecture["sub_title"].replace(" ", "") == LECTURE_TITLE
-              and lecture.get("has_playback")
-          ]
-          if len(matches) != 1:
-              raise SystemExit(f"Expected one playable recording on {LECTURE_DATE}, found {len(matches)}")
-
-          lecture = matches[0]
-          sub_id = str(lecture["sub_id"])
+          by_date = {}
+          for lecture in course["lectures"]:
+              if lecture.get("has_playback") and "2026-11-01" <= lecture["date"] < CUTOFF_DATE:
+                  by_date.setdefault(lecture["date"], []).append(lecture)
+          dates = sorted(by_date)[-LECTURE_COUNT:]
+          if len(dates) != LECTURE_COUNT or any(len(by_date[date]) != 1 for date in dates):
+              raise SystemExit("Could not identify exactly one playable recording for each of the three most recent class dates")
+          lectures = [by_date[date][0] for date in dates]
           course_title = course["title"]
-          print(f"Target lecture: {course_title} / {lecture['sub_title']} (course {COURSE_ID}, lecture {sub_id})", flush=True)
+          print("Selected lecture dates: " + ", ".join(dates), flush=True)
           db = main.Database()
           db.upsert_course(COURSE_ID, course_title, course["teacher"])
-          db.insert_lecture(sub_id, COURSE_ID, lecture["sub_title"], LECTURE_DATE)
           summary_module.SYSTEM_PROMPT += (
-              "\n本次学生最关心老师在这一节宣布的期末考核要求。"
-              "请把【期末考试要求】放在摘要最前，逐项清楚记录考核形式、题目或范围、"
-              "字数或时长、材料与格式、截止时间、提交方式和评分规则。"
-              "只写老师明确说过的要求，未找到时注明录播中未明确。"
-              "如果输入有相应时间标记，注明老师讲到要求时的近似录播位置。"
-              "请区分老师举例、课堂练习与必须遵守的期末要求。"
+              "\n摘要最前加入【期末写作素材】。若课上提到期末写作，区分老师明确宣布的要求和课堂例子。"
+              "重点整理可用于讨论模仿、挪用、拼贴、复制和生成式人工智能艺术的观点及作品案例。"
+              "区分课堂证据和可延伸的论文问题，仅依据输入提取内容，标注可核对的近似录播时间。"
+              "人名、作品名、年代或老师要求不清楚时注明待核对。"
           )
-          existing = db.get_lecture(sub_id)
-          summary = existing.get("summary")
-          if not summary:
-              transcriber = main.Transcriber()
-              summarizer = main.Summarizer()
-              scheduler = main.Scheduler(reporter=reporter)
-              try:
-                  runner = main.LectureRunner(client, db, scheduler, transcriber, summarizer, reporter)
-                  runner.prefetch_first(COURSE_ID, sub_id)
-                  summary = runner.run(COURSE_ID, course_title, lecture)
-              finally:
-                  scheduler.shutdown()
-          if not summary:
-              raise SystemExit("Target lecture did not produce a summary")
+          scheduler = main.Scheduler(reporter=reporter)
+          email_items = []
+          missing = []
+          try:
+              runner = main.LectureRunner(client, db, scheduler, main.Transcriber(), main.Summarizer(), reporter)
+              for lecture in lectures:
+                  sub_id = str(lecture["sub_id"])
+                  date = lecture["date"]
+                  print(f"Target lecture: {course_title} / {lecture['sub_title']} (course {COURSE_ID}, lecture {sub_id})", flush=True)
+                  db.insert_lecture(sub_id, COURSE_ID, lecture["sub_title"], date)
+                  existing = db.get_lecture(sub_id)
+                  summary = existing.get("summary")
+                  if not summary:
+                      try:
+                          main._check_session(client)
+                          runner.prefetch_first(COURSE_ID, sub_id)
+                          summary = runner.run(COURSE_ID, course_title, lecture)
+                      except Exception as exc:
+                          reporter.info(f"Lecture failed on {date}: {type(exc).__name__}")
+                      finally:
+                          scheduler.image_cache.discard(sub_id)
+                          scheduler.audio_downloader.release(sub_id)
+                  if not summary:
+                      missing.append(date)
+                      continue
+                  email_items.append({
+                      "sub_id": sub_id,
+                      "course_title": course_title,
+                      "sub_title": lecture["sub_title"],
+                      "date": date,
+                      "summary": summary,
+                  })
+          finally:
+              scheduler.shutdown()
+
+          if not email_items:
+              raise SystemExit("None of the selected lectures produced a summary")
           if not main.config.RECEIVER_EMAIL:
               raise SystemExit("RECEIVER_EMAIL is missing")
-          emailer = main.Emailer()
-          reporter.email_summary(1)
-          if not emailer.send([{
-              "sub_id": sub_id,
-              "course_title": course_title,
-              "sub_title": lecture["sub_title"],
-              "date": LECTURE_DATE,
-              "summary": summary,
-          }]):
-              raise SystemExit("Sending the target summary failed")
-          db.mark_emailed_batch([sub_id])
+          reporter.email_summary(len(email_items))
+          if not main.Emailer().send(email_items):
+              raise SystemExit("Sending the selected lecture summaries failed")
+          db.mark_emailed_batch([item["sub_id"] for item in email_items])
           reporter.run_footer()
+          if missing:
+              raise SystemExit("No summary for selected dates: " + ", ".join(missing))
           PY
 
       - name: Deploy database to data branch
