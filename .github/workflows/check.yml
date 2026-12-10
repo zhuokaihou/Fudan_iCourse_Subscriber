@@ -1,10 +1,6 @@
-name: iCourse Check
+name: Visual Art lecture – December 4
 
 on:
-  schedule:
-    # Every day at 19:36 BTC (UTC + 8)
-    # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
-    - cron: "36 11 * * *"
   workflow_dispatch:
 
 permissions:
@@ -167,8 +163,8 @@ jobs:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
-          COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          CRAWL_TERM: ${{ secrets.CRAWL_TERM }}
+          COURSE_IDS: "40778"
+          USE_OFFICIAL_TRANSCRIPT: "true"
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
@@ -178,7 +174,72 @@ jobs:
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
-        run: python -u main.py
+        run: |
+          python -u - <<'PY'
+          import main
+          import src.ai.summarizer as summary_module
+
+          COURSE_ID = "40778"
+          LECTURE_DATE = "2026-12-04"
+          LECTURE_TITLE = "2026-12-04第8-9节"
+
+          reporter = main.Reporter()
+          reporter.run_header()
+          client = main.ICourseClient(main.login_with_retry())
+          course = client.get_course_detail(COURSE_ID)
+          matches = [
+              lecture for lecture in course["lectures"]
+              if lecture["date"] == LECTURE_DATE
+              and lecture["sub_title"].replace(" ", "") == LECTURE_TITLE
+              and lecture.get("has_playback")
+          ]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected one playable recording on {LECTURE_DATE}, found {len(matches)}")
+
+          lecture = matches[0]
+          sub_id = str(lecture["sub_id"])
+          course_title = course["title"]
+          print(f"Target lecture: {course_title} / {lecture['sub_title']} (course {COURSE_ID}, lecture {sub_id})", flush=True)
+          db = main.Database()
+          db.upsert_course(COURSE_ID, course_title, course["teacher"])
+          db.insert_lecture(sub_id, COURSE_ID, lecture["sub_title"], LECTURE_DATE)
+          summary_module.SYSTEM_PROMPT += (
+              "\n本次学生最关心老师在这一节宣布的期末考核要求。"
+              "请把【期末考试要求】放在摘要最前，逐项清楚记录考核形式、题目或范围、"
+              "字数或时长、材料与格式、截止时间、提交方式和评分规则。"
+              "只写老师明确说过的要求，未找到时注明录播中未明确。"
+              "如果输入有相应时间标记，注明老师讲到要求时的近似录播位置。"
+              "请区分老师举例、课堂练习与必须遵守的期末要求。"
+          )
+          existing = db.get_lecture(sub_id)
+          summary = existing.get("summary")
+          if not summary:
+              transcriber = main.Transcriber()
+              summarizer = main.Summarizer()
+              scheduler = main.Scheduler(reporter=reporter)
+              try:
+                  runner = main.LectureRunner(client, db, scheduler, transcriber, summarizer, reporter)
+                  runner.prefetch_first(COURSE_ID, sub_id)
+                  summary = runner.run(COURSE_ID, course_title, lecture)
+              finally:
+                  scheduler.shutdown()
+          if not summary:
+              raise SystemExit("Target lecture did not produce a summary")
+          if not main.config.RECEIVER_EMAIL:
+              raise SystemExit("RECEIVER_EMAIL is missing")
+          emailer = main.Emailer()
+          reporter.email_summary(1)
+          if not emailer.send([{
+              "sub_id": sub_id,
+              "course_title": course_title,
+              "sub_title": lecture["sub_title"],
+              "date": LECTURE_DATE,
+              "summary": summary,
+          }]):
+              raise SystemExit("Sending the target summary failed")
+          db.mark_emailed_batch([sub_id])
+          reporter.run_footer()
+          PY
 
       - name: Deploy database to data branch
         if: always()
